@@ -10,6 +10,7 @@ use std::{
 const HEADER: usize = 16;
 const INDEX_LIMIT: usize = 4096;
 const LINEAR_WINDOW: u64 = 65536;
+const TRAILER_LIMIT: usize = 64;
 
 struct CountedFile {
     file: File,
@@ -297,6 +298,8 @@ impl Reader {
             self.samples == 0 || next <= self.samples,
             "FLAC frame outside timeline"
         );
+        let final_frame = next == self.samples;
+        let scan_limit = self.limit + if final_frame { TRAILER_LIMIT } else { 0 };
         let mut bytes = Vec::with_capacity(4096.min(self.limit));
         let mut crc = 0;
         loop {
@@ -306,7 +309,7 @@ impl Reader {
             let Some(byte) = self.byte()? else {
                 break;
             };
-            if byte == 255 && bytes.len() >= header.length + 2 && crc == 0 {
+            if !final_frame && byte == 255 && bytes.len() >= header.length + 2 && crc == 0 {
                 self.file.seek_relative(-1)?;
                 self.position -= 1;
                 if self.header()?.is_some_and(|h| h.sample == next) {
@@ -314,10 +317,28 @@ impl Reader {
                 }
                 self.byte()?;
             }
-            ensure!(bytes.len() < self.limit, "FLAC frame exceeds packet budget");
+            ensure!(bytes.len() < scan_limit, "FLAC frame exceeds packet budget");
             bytes.push(byte);
             crc = crc16(crc, byte);
         }
+        if final_frame {
+            // STREAMINFO identifies the final frame, while the subframes locate
+            // its CRC footer even if a file has extra bytes after the audio.
+            let end = frame_end(&bytes, header, self.bits, self.channels)
+                .context("invalid final FLAC frame")?;
+            ensure!(
+                bytes.len() - end <= TRAILER_LIMIT,
+                "excess FLAC trailing data"
+            );
+            if end < bytes.len() {
+                bytes.truncate(end);
+                crc = bytes.iter().copied().fold(0, crc16);
+            }
+        }
+        ensure!(
+            bytes.len() <= self.limit,
+            "FLAC frame exceeds packet budget"
+        );
         ensure!(
             bytes.len() >= header.length + 2 && crc == 0,
             "invalid FLAC frame CRC16"
@@ -420,6 +441,128 @@ impl Reader {
             }
             self.next(check)?.context("seek outside FLAC audio")?;
         }
+    }
+}
+
+// Locate the byte-aligned CRC16 footer by walking the FLAC subframes (RFC 9639 §9.2).
+fn frame_end(bytes: &[u8], header: Header, bits: u8, channels: u16) -> Option<usize> {
+    let side_channel = match bytes.get(3)? >> 4 {
+        8 | 10 => Some(1),
+        9 => Some(0),
+        _ => None,
+    };
+    let mut data = FrameBits {
+        bytes: bytes.get(header.length..bytes.len().checked_sub(2)?)?,
+        position: 0,
+    };
+    for channel in 0..channels {
+        let width = usize::from(bits) + usize::from(side_channel == Some(channel));
+        data.skip_subframe(header.frames as usize, width)?;
+    }
+    let padding = (8 - data.position % 8) % 8;
+    if data.read(padding)? != 0 {
+        return None;
+    }
+    Some(header.length + data.position / 8 + 2)
+}
+
+struct FrameBits<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl FrameBits<'_> {
+    fn skip(&mut self, bits: usize) -> Option<()> {
+        let end = self.position + bits;
+        if end > self.bytes.len() * 8 {
+            return None;
+        }
+        self.position = end;
+        Some(())
+    }
+
+    fn read(&mut self, bits: usize) -> Option<usize> {
+        let start = self.position;
+        self.skip(bits)?;
+        let mut value = 0;
+        for bit in start..self.position {
+            value = (value << 1) | usize::from((self.bytes[bit / 8] >> (7 - bit % 8)) & 1);
+        }
+        Some(value)
+    }
+
+    fn skip_unary(&mut self) -> Option<()> {
+        loop {
+            let offset = self.position % 8;
+            let byte = self.bytes.get(self.position / 8)? << offset;
+            if byte != 0 {
+                return self.skip(byte.leading_zeros() as usize + 1);
+            }
+            self.skip(8 - offset)?;
+        }
+    }
+
+    fn skip_subframe(&mut self, samples: usize, mut width: usize) -> Option<()> {
+        let flags = self.read(8)?;
+        if flags & 128 != 0 {
+            return None;
+        }
+        if flags & 1 != 0 {
+            let start = self.position;
+            self.skip_unary()?;
+            width = width.checked_sub(self.position - start)?;
+            if width == 0 {
+                return None;
+            }
+        }
+        let kind = flags >> 1;
+        let order = match kind {
+            0 => return self.skip(width),
+            1 => return self.skip(samples * width),
+            8..=12 => kind - 8,
+            32..=63 => kind - 31,
+            _ => return None,
+        };
+        self.skip(order * width)?;
+        if kind >= 32 {
+            let precision = self.read(4)? + 1;
+            if precision == 16 {
+                return None;
+            }
+            self.skip(5 + order * precision)?;
+        }
+        self.skip_residual(samples, order)
+    }
+
+    fn skip_residual(&mut self, samples: usize, order: usize) -> Option<()> {
+        let parameter_bits = match self.read(2)? {
+            0 => 4,
+            1 => 5,
+            _ => return None,
+        };
+        let partitions = 1 << self.read(4)?;
+        let partition_samples = samples / partitions;
+        if !samples.is_multiple_of(partitions) || partition_samples <= order {
+            return None;
+        }
+        for partition in 0..partitions {
+            let count = if partition == 0 {
+                partition_samples - order
+            } else {
+                partition_samples
+            };
+            let parameter = self.read(parameter_bits)?;
+            if parameter == (1 << parameter_bits) - 1 {
+                let width = self.read(5)?;
+                self.skip(count * width)?;
+            } else {
+                for _ in 0..count {
+                    self.skip_unary()?;
+                    self.skip(parameter)?;
+                }
+            }
+        }
+        Some(())
     }
 }
 
@@ -638,6 +781,73 @@ mod tests {
             let _ = std::fs::remove_file(&self.0);
         }
     }
+    #[test]
+    fn final_frame_excludes_trailing_bytes_during_playback_and_seek() -> Result<()> {
+        let check = || Ok(());
+        for (name, trailer) in [("audio-tail.flac", [0xa5; 15]), ("cover.flac", [0; 15])] {
+            let mut bytes = std::fs::read(fixture(name))?;
+            let mut clean = Reader::open(&fixture(name), 16 * 1024 * 1024, &check)?;
+            let target = clean.samples - 1;
+            clean.seek(target, &check)?;
+            let final_bytes = bytes[clean.position as usize..].to_vec();
+
+            bytes.extend_from_slice(&trailer);
+            let file = Temp::new(name, &bytes);
+            let mut reader = Reader::open(&file.0, 16 * 1024 * 1024, &check)?;
+            loop {
+                let packet = reader.next(&check)?.context("missing final frame")?;
+                if packet.sample + u64::from(packet.frames) == reader.samples {
+                    assert_eq!(packet.bytes, final_bytes);
+                    break;
+                }
+            }
+            assert!(reader.next(&check)?.is_none());
+
+            reader.seek(target, &check)?;
+            reader.limit = final_bytes.len();
+            assert_eq!(reader.next(&check)?.unwrap().bytes, final_bytes);
+            assert!(reader.next(&check)?.is_none());
+
+            reader.seek(target, &check)?;
+            reader.limit -= 1;
+            assert!(reader.next(&check).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn final_frame_requires_its_own_crc_and_bounded_trailer() -> Result<()> {
+        let check = || Ok(());
+        let mut bytes = std::fs::read(fixture("audio-tail.flac"))?;
+        let mut clean = Reader::open(&fixture("audio-tail.flac"), 16 * 1024 * 1024, &check)?;
+        let target = clean.samples - 1;
+        clean.seek(target, &check)?;
+        let final_start = clean.position as usize;
+
+        let mut excessive_trailer = bytes.clone();
+        excessive_trailer.extend_from_slice(&[0; TRAILER_LIMIT + 1]);
+        let file = Temp::new("large-trailer", &excessive_trailer);
+        let mut reader = Reader::open(&file.0, 16 * 1024 * 1024, &check)?;
+        reader.seek(target, &check)?;
+        assert_eq!(
+            reader.next(&check).err().unwrap().to_string(),
+            "excess FLAC trailing data"
+        );
+
+        *bytes.last_mut().unwrap() ^= 1;
+        let remainder = bytes[final_start..].iter().copied().fold(0, crc16);
+        bytes.extend_from_slice(&remainder.to_be_bytes());
+        assert_eq!(bytes[final_start..].iter().copied().fold(0, crc16), 0);
+        let file = Temp::new("damaged-footer", &bytes);
+        let mut reader = Reader::open(&file.0, 16 * 1024 * 1024, &check)?;
+        reader.seek(target, &check)?;
+        assert_eq!(
+            reader.next(&check).err().unwrap().to_string(),
+            "invalid FLAC frame CRC16"
+        );
+        Ok(())
+    }
+
     #[test]
     fn corruption_truncation_and_packet_budget_are_errors() -> Result<()> {
         let source = std::fs::read(fixture("audio-tail.flac"))?;
